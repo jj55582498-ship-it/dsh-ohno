@@ -37,5 +37,14 @@
   },
   "engines": {
     "node": ">=22.16.0"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jj55582498-ship-it/dsh-ohno.git"
+  },
+  "homepage": "https://github.com/jj55582498-ship-it/dsh-ohno#readme",
+  "bugs": {
+    "url": "https://github.com/jj55582498-ship-it/dsh-ohno/issues"
+  },
+  "author": "jj55582498"
 }

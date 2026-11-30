@@ -261,7 +261,15 @@ export function apply(ctx, config = {}) {
         sessionStates.delete(sid)
         continue
       }
-      if (isArchived(sid)) continue
+      if (isArchived(sid)) {
+        const prev = sessionStates.get(sid)
+        if (prev && prev.awayUntil > 0) {
+          prev.awayUntil = 0
+          prev.awayBlockSteps = false
+          pushClient({ sessionId: sid, clear: true })
+        }
+        continue
+      }
 
       const st = getState(sid)
       if (st.awayUntil > 0) {
@@ -343,6 +351,15 @@ export function apply(ctx, config = {}) {
     lastBossDecision.delete(session.id)
     awayAutoReplySessions.delete(session.id)
     pushClient({ sessionId: session.id, clear: true })
+  })
+  ctx.on('workspace/session-archiving', ({ sessionId } = {}) => {
+    if (!sessionId) return
+    const prev = sessionStates.get(sessionId)
+    if (prev && prev.awayUntil > 0) {
+      prev.awayUntil = 0
+      prev.awayBlockSteps = false
+      pushClient({ sessionId, clear: true })
+    }
   })
 
   // 老板发言与多余步数拦截：仅对处于离席期的当前会话截断，不影响新开窗口

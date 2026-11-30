@@ -221,15 +221,22 @@ export function apply(ctx, config = {}) {
     const stepIdx = Math.min(4, Math.floor((elapsed - warnStartMs) / stepMs))
     if (sentStages.has(stepIdx)) return
 
-    // 找一个活跃且空闲的 ohno 会话发话
+    // 找一个活跃的 ohno 会话发话；若正在发言/跑任务，先打断再发话
     for (const [sid, session] of sessions.entries()) {
       if (presetOf(session) !== presetId) {
         sessions.delete(sid)
         continue
       }
       const agent = ctx.agents?.get(sid)
-      if (!agent || agent.status !== 'idle') continue
-      if (!agent.model?.current?.()) continue
+      if (!agent || !agent.model?.current?.()) continue
+
+      if (agent.status !== 'idle') {
+        trace(`interrupt busy agent session=${sid} status=${agent.status} stage=${stepIdx}`)
+        try { agent.cancel?.({ kind: 'hook', reason: 'dsh-ohno: urgent bathroom break' }) } catch { /* ignore */ }
+        const retry = setTimeout(tick, 200)
+        retry.unref?.()
+        break
+      }
 
       sentStages.add(stepIdx)
       const isFinal60 = stepIdx >= 4

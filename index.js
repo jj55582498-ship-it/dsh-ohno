@@ -93,12 +93,21 @@ export function apply(ctx, config = {}) {
 
   trace(`apply preset=${presetId} warnStart=${warnStartMs} step=${stepMs} away=${awayMs}`)
 
-  let cycleStart = nowFn()
-  let sentStages = new Set() // 0..3 for 56,57,58,59; 4 for 60
-  let awayUntil = 0
-  let awayKind = 'cleanup'
-  let awayBlockSteps = false
+  const bootTime = nowFn()
   let lastBossDecision = new Map() // sessionId -> 'allow' | 'deny'
+  const sessionStates = new Map() // sessionId -> { cycleStart, sentStages, awayUntil, awayKind, awayBlockSteps }
+
+  function getState(sid) {
+    let st = sessionStates.get(sid)
+    if (!st) {
+      const now = nowFn()
+      // 若 DSH 启动已超过 warnStartMs，新开窗口从当前时刻重新算周期，避免刚建窗就被秒禁言
+      const start = now - bootTime < warnStartMs ? bootTime : now
+      st = { cycleStart: start, sentStages: new Set(), awayUntil: 0, awayKind: 'cleanup', awayBlockSteps: false }
+      sessionStates.set(sid, st)
+    }
+    return st
+  }
 
   const chosen = new Map()
   const sessions = new Map() // sessionId -> session
@@ -201,11 +210,12 @@ export function apply(ctx, config = {}) {
     ctx.effect(() => disposeSection)
   }
 
-  function resetCycle(now) {
-    cycleStart = now
-    sentStages = new Set()
-    awayUntil = 0
-    awayBlockSteps = false
+  function resetCycle(sid, now) {
+    const st = getState(sid)
+    st.cycleStart = now
+    st.sentStages = new Set()
+    st.awayUntil = 0
+    st.awayBlockSteps = false
     pushClient({ clear: true })
   }
 
@@ -219,29 +229,31 @@ export function apply(ctx, config = {}) {
 
   function tick() {
     const now = nowFn()
-    if (awayUntil > 0) {
-      if (now >= awayUntil) {
-        trace('away period finished -> reset 1h cycle')
-        resetCycle(now)
-      }
-      return
-    }
-
-    const elapsed = now - cycleStart
-    if (elapsed < warnStartMs) return
-
-    const stepIdx = Math.min(4, Math.floor((elapsed - warnStartMs) / stepMs))
-    if (sentStages.has(stepIdx)) return
-
-    let fired = false
     let needRetry = false
-    // 给所有未归档的活跃 ohno 会话发话；若正在发言/跑任务，先打断再发话
+
     for (const [sid, session] of sessions.entries()) {
       if (presetOf(session) !== presetId) {
         sessions.delete(sid)
+        sessionStates.delete(sid)
         continue
       }
       if (isArchived(sid)) continue
+
+      const st = getState(sid)
+      if (st.awayUntil > 0) {
+        if (now >= st.awayUntil) {
+          trace(`away period finished -> reset 1h cycle session=${sid}`)
+          resetCycle(sid, now)
+        }
+        continue
+      }
+
+      const elapsed = now - st.cycleStart
+      if (elapsed < warnStartMs) continue
+
+      const stepIdx = Math.min(4, Math.floor((elapsed - warnStartMs) / stepMs))
+      if (st.sentStages.has(stepIdx)) continue
+
       const agent = ctx.agents?.get(sid)
       if (!agent || !agent.model?.current?.()) continue
 
@@ -252,10 +264,13 @@ export function apply(ctx, config = {}) {
         continue
       }
 
-      fired = true
+      st.sentStages.add(stepIdx)
       const isFinal60 = stepIdx >= 4
       if (isFinal60) {
-        trace(`stage=60m awayUntil=${now + awayMs} session=${sid}`)
+        st.awayUntil = now + awayMs
+        st.awayKind = 'cleanup'
+        pushClient({ kind: 'cleanup', awayUntil: st.awayUntil, remainingSec: Math.ceil(awayMs / 1000) })
+        trace(`stage=60m awayUntil=${st.awayUntil} session=${sid}`)
       } else {
         trace(`stage=${56 + stepIdx}m session=${sid}`)
       }
@@ -265,14 +280,6 @@ export function apply(ctx, config = {}) {
       else dispatch()
     }
 
-    if (fired) {
-      sentStages.add(stepIdx)
-      if (stepIdx >= 4) {
-        awayUntil = now + awayMs
-        awayKind = 'cleanup'
-        pushClient({ kind: 'cleanup', awayUntil, remainingSec: Math.ceil(awayMs / 1000) })
-      }
-    }
     if (needRetry) {
       const retry = setTimeout(tick, 200)
       retry.unref?.()
@@ -283,9 +290,11 @@ export function apply(ctx, config = {}) {
     if (!session?.id) return
     if (presetOf(session) !== presetId) {
       sessions.delete(session.id)
+      sessionStates.delete(session.id)
       return
     }
     sessions.set(session.id, session)
+    getState(session.id)
   }
 
   ctx.on('session/event', (session, event) => {
@@ -299,43 +308,46 @@ export function apply(ctx, config = {}) {
   })
   ctx.on('session/disposed', (session) => {
     sessions.delete(session.id)
+    sessionStates.delete(session.id)
     chosen.delete(session.id)
     lastBossDecision.delete(session.id)
   })
 
-  // 老板发言与多余步数拦截：3 分钟离席期内，玩家发言和 AI 后续工具步数一律直接截断
+  // 老板发言与多余步数拦截：仅对处于离席期的当前会话截断，不影响新开窗口
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next()
     const agent = payload?.agent
     if (!agent || presetOf(agent.session) !== presetId) return decision
     if (!decision || decision.kind !== 'enter' || !Array.isArray(decision.messages)) return decision
 
+    const sid = agent.session?.id ?? agent.id
+    const st = getState(sid)
     const now = nowFn()
     const userMsgs = decision.messages.filter((m) => m?.source?.kind === 'user')
     const hasOhnoNotice = decision.messages.some((m) => m?.source?.kind === 'dsh-ohno')
 
-    if (awayUntil > 0 && now < awayUntil) {
+    if (st.awayUntil > 0 && now < st.awayUntil) {
       if (userMsgs.length > 0) {
-        const rem = Math.max(1, Math.ceil((awayUntil - now) / 1000))
-        trace(`blocked user input during away (${rem}s left) session=${agent.id}`)
-        pushClient({ kind: awayKind, blocked: true, remainingSec: rem })
+        const rem = Math.max(1, Math.ceil((st.awayUntil - now) / 1000))
+        trace(`blocked user input during away (${rem}s left) session=${sid}`)
+        pushClient({ kind: st.awayKind, blocked: true, remainingSec: rem })
         try { agent.cancel?.({ kind: 'hook', reason: 'dsh-ohno: away cleaning up' }) } catch { /* ignore */ }
         return { ...decision, messages: [] }
       }
-      if (awayBlockSteps && !hasOhnoNotice) {
-        trace(`blocked extra agent step during away session=${agent.id}`)
+      if (st.awayBlockSteps && !hasOhnoNotice) {
+        trace(`blocked extra agent step during away session=${sid}`)
         try { agent.cancel?.({ kind: 'hook', reason: 'dsh-ohno: away for 3 minutes' }) } catch { /* ignore */ }
         return { ...decision, messages: [] }
       }
       if (hasOhnoNotice) {
-        awayBlockSteps = true
+        st.awayBlockSteps = true
       }
       return decision
     }
 
     if (userMsgs.length === 0) return decision
 
-    if (sentStages.size > 0) {
+    if (st.sentStages.size > 0) {
       const text = userMsgs
         .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
         .filter((b) => b?.type === 'text')
@@ -343,17 +355,17 @@ export function apply(ctx, config = {}) {
         .join(' ')
       const verdict = classifyBossReply(text)
       if (verdict === 'allow') {
-        trace(`boss approved -> 2m toilet break session=${agent.id}`)
-        lastBossDecision.set(agent.id, 'allow')
-        cycleStart = now
-        sentStages = new Set()
-        awayUntil = now + toiletMs
-        awayKind = 'toilet'
-        awayBlockSteps = true
-        pushClient({ kind: 'toilet', awayUntil, remainingSec: Math.ceil(toiletMs / 1000) })
+        trace(`boss approved -> 2m toilet break session=${sid}`)
+        lastBossDecision.set(sid, 'allow')
+        st.cycleStart = now
+        st.sentStages = new Set()
+        st.awayUntil = now + toiletMs
+        st.awayKind = 'toilet'
+        st.awayBlockSteps = true
+        pushClient({ kind: 'toilet', awayUntil: st.awayUntil, remainingSec: Math.ceil(toiletMs / 1000) })
       } else if (verdict === 'deny') {
-        trace(`boss denied -> keep urging session=${agent.id}`)
-        lastBossDecision.set(agent.id, 'deny')
+        trace(`boss denied -> keep urging session=${sid}`)
+        lastBossDecision.set(sid, 'deny')
       }
     }
 

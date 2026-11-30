@@ -62,9 +62,15 @@ window.__ModuleLoader__.load({
         if (!toast) return
         const m = Math.floor(rem / 60)
         const s = String(rem % 60).padStart(2, '0')
-        toast.textContent = ev.blocked
-          ? `👖 对方没憋住去收拾卫生换裤子了（还剩 ${m}:${s}），暂不允许发言`
-          : `👖 没憋住！对方去收拾卫生换裤子了，请等 ${m}:${s}（期间禁止发言）`
+        if (ev.kind === 'toilet') {
+          toast.textContent = ev.blocked
+            ? `🚽 对方正在上厕所（还剩 ${m}:${s}），暂不允许发言`
+            : `🚽 老板准假！对方去上厕所了，请等 ${m}:${s}（期间禁止发言）`
+        } else {
+          toast.textContent = ev.blocked
+            ? `👖 对方没憋住去收拾卫生换裤子了（还剩 ${m}:${s}），暂不允许发言`
+            : `👖 没憋住！对方去收拾卫生换裤子了，请等 ${m}:${s}（期间禁止发言）`
+        }
       }
       render()
       if (countdownTimer) clearInterval(countdownTimer)

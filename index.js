@@ -87,6 +87,7 @@ export function apply(ctx, config = {}) {
   const warnStartMs = Math.max(10, Number(config?.warnStartMs ?? 56 * 60_000))
   const stepMs = Math.max(10, Number(config?.stepMs ?? 60_000))
   const awayMs = Math.max(20, Number(config?.awayMs ?? 3 * 60_000))
+  const toiletMs = Math.max(20, Number(config?.toiletMs ?? 2 * 60_000))
   const scanMs = Math.max(20, Number(config?.scanMs ?? 10_000))
   const nowFn = typeof config?.now === 'function' ? config.now : () => Date.now()
 
@@ -95,6 +96,7 @@ export function apply(ctx, config = {}) {
   let cycleStart = nowFn()
   let sentStages = new Set() // 0..3 for 56,57,58,59; 4 for 60
   let awayUntil = 0
+  let awayKind = 'cleanup'
   let awayBlockSteps = false
   let lastBossDecision = new Map() // sessionId -> 'allow' | 'deny'
 
@@ -186,7 +188,7 @@ export function apply(ctx, config = {}) {
       const mode = lastBossDecision.get(session.id)
       if (mode === 'allow') {
         lastBossDecision.delete(session.id)
-        return '【当前状态】老板刚才已经同意你去上厕所了！请立刻用轻松、感激又带着点劫后余生的随机口吻表示“去尿完了，舒服多了，现在回来继续工作”，然后顺带回应老板。'
+        return '【当前状态】老板刚才已经同意你去上厕所了！请立刻用轻松、感激又带着点劫后余生的随机口吻说「谢谢老板，我这就去上厕所，等我 2 分钟」，不要调用工具或继续任务，说完这句直接去厕所。'
       }
       if (mode === 'deny') {
         lastBossDecision.delete(session.id)
@@ -244,7 +246,8 @@ export function apply(ctx, config = {}) {
       const isFinal60 = stepIdx >= 4
       if (isFinal60) {
         awayUntil = now + awayMs
-        pushClient({ awayUntil, remainingSec: Math.ceil(awayMs / 1000) })
+        awayKind = 'cleanup'
+        pushClient({ kind: 'cleanup', awayUntil, remainingSec: Math.ceil(awayMs / 1000) })
         trace(`stage=60m awayUntil=${awayUntil} session=${sid}`)
       } else {
         trace(`stage=${56 + stepIdx}m session=${sid}`)
@@ -296,7 +299,7 @@ export function apply(ctx, config = {}) {
       if (userMsgs.length > 0) {
         const rem = Math.max(1, Math.ceil((awayUntil - now) / 1000))
         trace(`blocked user input during away (${rem}s left) session=${agent.id}`)
-        pushClient({ blocked: true, remainingSec: rem })
+        pushClient({ kind: awayKind, blocked: true, remainingSec: rem })
         try { agent.cancel?.({ kind: 'hook', reason: 'dsh-ohno: away cleaning up' }) } catch { /* ignore */ }
         return { ...decision, messages: [] }
       }
@@ -321,9 +324,14 @@ export function apply(ctx, config = {}) {
         .join(' ')
       const verdict = classifyBossReply(text)
       if (verdict === 'allow') {
-        trace(`boss approved -> reset cycle session=${agent.id}`)
+        trace(`boss approved -> 2m toilet break session=${agent.id}`)
         lastBossDecision.set(agent.id, 'allow')
-        resetCycle(now)
+        cycleStart = now
+        sentStages = new Set()
+        awayUntil = now + toiletMs
+        awayKind = 'toilet'
+        awayBlockSteps = true
+        pushClient({ kind: 'toilet', awayUntil, remainingSec: Math.ceil(toiletMs / 1000) })
       } else if (verdict === 'deny') {
         trace(`boss denied -> keep urging session=${agent.id}`)
         lastBossDecision.set(agent.id, 'deny')

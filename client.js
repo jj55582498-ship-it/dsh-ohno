@@ -63,8 +63,8 @@ window.__ModuleLoader__.load({
         const m = Math.floor(rem / 60)
         const s = String(rem % 60).padStart(2, '0')
         toast.textContent = ev.blocked
-          ? `🚽 对方正在处理个人卫生（还剩 ${m}:${s}），暂不允许发言`
-          : `🚽 模型去处理个人卫生了，请等 ${m}:${s}（期间禁止发言）`
+          ? `👖 对方没憋住去收拾卫生换裤子了（还剩 ${m}:${s}），暂不允许发言`
+          : `👖 没憋住！对方去收拾卫生换裤子了，请等 ${m}:${s}（期间禁止发言）`
       }
       render()
       if (countdownTimer) clearInterval(countdownTimer)

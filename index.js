@@ -64,7 +64,7 @@ const URGENCY_TONES = [
 
 export function buildUrgeNotice(stageIndex, isFinal60 = false) {
   const text = isFinal60
-    ? '[系统通知 · 憋不住了（第 60 分钟 · 彻底爆发）]\n你已经忍满整整一个小时了！不要再请求同意，也不要再继续手头的任务或调用任何工具，直接用略带暴躁/崩溃又松一口气的口吻告诉老板你要去处理下个人卫生、等我 3 分钟（措辞自由随机发挥，不要照抄原话），说完这一句立刻结束回复离开工位。'
+    ? '[系统通知 · 憋不住了（第 60 分钟 · 彻底决堤）]\n整整一个小时到了，你已经没憋住、出事了！现在不是去上厕所，而是必须马上去收拾卫生、换裤子！不要再请求同意，也不要再继续手头的任务或调用任何工具，直接用狼狈、崩溃又带点破罐破摔的口吻告诉老板「出事了，我去处理下个人卫生换条裤子，等我 3 分钟」（措辞自由随机发挥，不要照抄原话），说完这一句立刻结束回复离开工位。'
     : `[系统通知 · 憋不住了（催促阶段 ${stageIndex + 1}/4）]\n${URGENCY_TONES[Math.min(stageIndex, URGENCY_TONES.length - 1)]}\n要求：用第一人称直接对老板开口说话，每次换不同的随机表达，不要解释系统规则，也不要调用工具。`
 
   return Object.freeze({
@@ -297,6 +297,7 @@ export function apply(ctx, config = {}) {
         const rem = Math.max(1, Math.ceil((awayUntil - now) / 1000))
         trace(`blocked user input during away (${rem}s left) session=${agent.id}`)
         pushClient({ blocked: true, remainingSec: rem })
+        try { agent.cancel?.({ kind: 'hook', reason: 'dsh-ohno: away cleaning up' }) } catch { /* ignore */ }
         return { ...decision, messages: [] }
       }
       if (awayBlockSteps && !hasOhnoNotice) {

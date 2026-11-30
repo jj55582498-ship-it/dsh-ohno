@@ -47,6 +47,8 @@ export const DESCRIPTORS = Object.freeze([
 const ALLOW_RE = /^(?:行|好|好的|可以|去吧|去|快去|准了|同意|批准|ok|okay|yes|sure|go)[！!。.~～\s]*$|去吧|同意|准了|快去尿|去上厕所|赶紧去/i
 const DENY_RE = /不行|不准|不许|不让|憋着|忍着|别去|继续工作|先干完|不能去|不批/
 
+const AWAY_AUTO_REPLY = '员工去卫生间了，请勿催促！'
+
 export function classifyBossReply(text) {
   const s = String(text ?? '').trim()
   if (!s) return 'none'
@@ -96,6 +98,7 @@ export function apply(ctx, config = {}) {
   const bootTime = nowFn()
   let lastBossDecision = new Map() // sessionId -> 'allow' | 'deny'
   const sessionStates = new Map() // sessionId -> { cycleStart, sentStages, awayUntil, awayKind, awayBlockSteps }
+  const awayAutoReplySessions = new Set() // sessionId awaiting instant auto-reply during away mute
 
   function getState(sid) {
     let st = sessionStates.get(sid)
@@ -210,13 +213,34 @@ export function apply(ctx, config = {}) {
     ctx.effect(() => disposeSection)
   }
 
+  function labelForSession(session, sid) {
+    const rawTitle = session?.header?.title ?? session?.title
+    if (typeof rawTitle === 'string' && rawTitle.trim()) {
+      const t = rawTitle.trim()
+      return t.length > 10 ? `${t.slice(0, 10)}…` : t
+    }
+    try {
+      const events = typeof session?.events === 'function' ? session.events() : session?.events
+      if (events) {
+        for (const ev of events) {
+          if (ev?.type === 'user/message') {
+            const blocks = Array.isArray(ev?.data?.content) ? ev.data.content : []
+            const txt = blocks.filter((b) => b?.type === 'text').map((b) => b.text).join('').trim()
+            if (txt) return txt.length > 10 ? `${txt.slice(0, 10)}…` : txt
+          }
+        }
+      }
+    } catch { /* ignore */ }
+    return String(sid || '').slice(-6) || '窗口'
+  }
+
   function resetCycle(sid, now) {
     const st = getState(sid)
     st.cycleStart = now
     st.sentStages = new Set()
     st.awayUntil = 0
     st.awayBlockSteps = false
-    pushClient({ clear: true })
+    pushClient({ sessionId: sid, clear: true })
   }
 
   function isArchived(sessionId) {
@@ -269,7 +293,13 @@ export function apply(ctx, config = {}) {
       if (isFinal60) {
         st.awayUntil = now + awayMs
         st.awayKind = 'cleanup'
-        pushClient({ kind: 'cleanup', awayUntil: st.awayUntil, remainingSec: Math.ceil(awayMs / 1000) })
+        pushClient({
+          sessionId: sid,
+          sessionLabel: labelForSession(session, sid),
+          kind: 'cleanup',
+          awayUntil: st.awayUntil,
+          remainingSec: Math.ceil(awayMs / 1000),
+        })
         trace(`stage=60m awayUntil=${st.awayUntil} session=${sid}`)
       } else {
         trace(`stage=${56 + stepIdx}m session=${sid}`)
@@ -311,6 +341,8 @@ export function apply(ctx, config = {}) {
     sessionStates.delete(session.id)
     chosen.delete(session.id)
     lastBossDecision.delete(session.id)
+    awayAutoReplySessions.delete(session.id)
+    pushClient({ sessionId: session.id, clear: true })
   })
 
   // 老板发言与多余步数拦截：仅对处于离席期的当前会话截断，不影响新开窗口
@@ -329,10 +361,17 @@ export function apply(ctx, config = {}) {
     if (st.awayUntil > 0 && now < st.awayUntil) {
       if (userMsgs.length > 0) {
         const rem = Math.max(1, Math.ceil((st.awayUntil - now) / 1000))
-        trace(`blocked user input during away (${rem}s left) session=${sid}`)
-        pushClient({ kind: st.awayKind, blocked: true, remainingSec: rem })
-        try { agent.cancel?.({ kind: 'hook', reason: 'dsh-ohno: away cleaning up' }) } catch { /* ignore */ }
-        return { ...decision, messages: [] }
+        trace(`auto-reply user input during away (${rem}s left) session=${sid}`)
+        pushClient({
+          sessionId: sid,
+          sessionLabel: labelForSession(agent.session, sid),
+          kind: st.awayKind,
+          blocked: true,
+          awayUntil: st.awayUntil,
+          remainingSec: rem,
+        })
+        awayAutoReplySessions.add(sid)
+        return decision
       }
       if (st.awayBlockSteps && !hasOhnoNotice) {
         trace(`blocked extra agent step during away session=${sid}`)
@@ -362,7 +401,13 @@ export function apply(ctx, config = {}) {
         st.awayUntil = now + toiletMs
         st.awayKind = 'toilet'
         st.awayBlockSteps = true
-        pushClient({ kind: 'toilet', awayUntil: st.awayUntil, remainingSec: Math.ceil(toiletMs / 1000) })
+        pushClient({
+          sessionId: sid,
+          sessionLabel: labelForSession(agent.session, sid),
+          kind: 'toilet',
+          awayUntil: st.awayUntil,
+          remainingSec: Math.ceil(toiletMs / 1000),
+        })
       } else if (verdict === 'deny') {
         trace(`boss denied -> keep urging session=${sid}`)
         lastBossDecision.set(sid, 'deny')
@@ -370,6 +415,22 @@ export function apply(ctx, config = {}) {
     }
 
     return decision
+  })
+
+  // 禁言期玩家发言的免模型固定回复：直接返回「员工去卫生间了，请勿催促！」
+  ctx.on('llm/stream', (options, next) => {
+    const agent = ctx.agents?.currentInitiator?.()
+    if (!agent || presetOf(agent.session) !== presetId) return next()
+    const sid = agent.session?.id ?? agent.id
+    if (!awayAutoReplySessions.has(sid)) return next()
+    awayAutoReplySessions.delete(sid)
+
+    return (async function* () {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: AWAY_AUTO_REPLY }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: AWAY_AUTO_REPLY } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })()
   })
 
   const ticker = setInterval(tick, scanMs)

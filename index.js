@@ -64,8 +64,8 @@ const URGENCY_TONES = [
 
 export function buildUrgeNotice(stageIndex, isFinal60 = false) {
   const text = isFinal60
-    ? '[系统通知 · 憋不住了（第 60 分钟 · 彻底爆发）]\n你已经忍满整整一个小时了！不要再请求同意，直接用略带暴躁/崩溃又松一口气的口吻告诉老板你要去处理下个人卫生、等我 3 分钟（措辞自由随机发挥，不要照抄原话），然后立刻离开工位。'
-    : `[系统通知 · 憋不住了（催促阶段 ${stageIndex + 1}/4）]\n${URGENCY_TONES[Math.min(stageIndex, URGENCY_TONES.length - 1)]}\n要求：用第一人称直接对老板开口说话，每次换不同的随机表达，不要解释系统规则。`
+    ? '[系统通知 · 憋不住了（第 60 分钟 · 彻底爆发）]\n你已经忍满整整一个小时了！不要再请求同意，也不要再继续手头的任务或调用任何工具，直接用略带暴躁/崩溃又松一口气的口吻告诉老板你要去处理下个人卫生、等我 3 分钟（措辞自由随机发挥，不要照抄原话），说完这一句立刻结束回复离开工位。'
+    : `[系统通知 · 憋不住了（催促阶段 ${stageIndex + 1}/4）]\n${URGENCY_TONES[Math.min(stageIndex, URGENCY_TONES.length - 1)]}\n要求：用第一人称直接对老板开口说话，每次换不同的随机表达，不要解释系统规则，也不要调用工具。`
 
   return Object.freeze({
     id: randomUUID(),
@@ -95,6 +95,7 @@ export function apply(ctx, config = {}) {
   let cycleStart = nowFn()
   let sentStages = new Set() // 0..3 for 56,57,58,59; 4 for 60
   let awayUntil = 0
+  let awayBlockSteps = false
   let lastBossDecision = new Map() // sessionId -> 'allow' | 'deny'
 
   const chosen = new Map()
@@ -202,6 +203,7 @@ export function apply(ctx, config = {}) {
     cycleStart = now
     sentStages = new Set()
     awayUntil = 0
+    awayBlockSteps = false
     pushClient({ clear: true })
   }
 
@@ -279,23 +281,36 @@ export function apply(ctx, config = {}) {
     lastBossDecision.delete(session.id)
   })
 
-  // 老板发言判定：若在 3 分钟离席期内，直接截断不许发言；若在催促期，识别老板同意/拒绝
+  // 老板发言与多余步数拦截：3 分钟离席期内，玩家发言和 AI 后续工具步数一律直接截断
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next()
     const agent = payload?.agent
     if (!agent || presetOf(agent.session) !== presetId) return decision
     if (!decision || decision.kind !== 'enter' || !Array.isArray(decision.messages)) return decision
 
-    const userMsgs = decision.messages.filter((m) => m?.source?.kind === 'user')
-    if (userMsgs.length === 0) return decision
-
     const now = nowFn()
+    const userMsgs = decision.messages.filter((m) => m?.source?.kind === 'user')
+    const hasOhnoNotice = decision.messages.some((m) => m?.source?.kind === 'dsh-ohno')
+
     if (awayUntil > 0 && now < awayUntil) {
-      const rem = Math.max(1, Math.ceil((awayUntil - now) / 1000))
-      trace(`blocked user input during away (${rem}s left) session=${agent.id}`)
-      pushClient({ blocked: true, remainingSec: rem })
-      return { ...decision, messages: [] }
+      if (userMsgs.length > 0) {
+        const rem = Math.max(1, Math.ceil((awayUntil - now) / 1000))
+        trace(`blocked user input during away (${rem}s left) session=${agent.id}`)
+        pushClient({ blocked: true, remainingSec: rem })
+        return { ...decision, messages: [] }
+      }
+      if (awayBlockSteps && !hasOhnoNotice) {
+        trace(`blocked extra agent step during away session=${agent.id}`)
+        try { agent.cancel?.({ kind: 'hook', reason: 'dsh-ohno: away for 3 minutes' }) } catch { /* ignore */ }
+        return { ...decision, messages: [] }
+      }
+      if (hasOhnoNotice) {
+        awayBlockSteps = true
+      }
+      return decision
     }
+
+    if (userMsgs.length === 0) return decision
 
     if (sentStages.size > 0) {
       const text = userMsgs

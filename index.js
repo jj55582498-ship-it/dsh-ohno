@@ -1,0 +1,316 @@
+/**
+ * dsh-ohno — 「憋不住了」模式。
+ *
+ * 只在 preset `ohno` 的会话里生效：
+ * 1. 从 DSH 客户端开启计时，每 1 小时为一个周期：
+ *    - 第 56 分钟：模型主动开口，用卑微小心翼翼的语气向老板请示去上厕所；
+ *    - 第 57、58、59 分钟：若老板还没同意（或明确拒绝），每分钟催促一次，语气越来越急迫、越来越暴躁；
+ *    - 期间若老板同意（去吧/准了/行/ok/可以等），模型立刻回复去完尿完了回来继续工作，并重置 1 小时计时；
+ *    - 若老板不同意，模型先委屈说「好的，我继续工作」，下一分钟继续更急迫地催；
+ *    - 第 60 分钟：模型彻底憋不住爆发，直接说要去处理个人卫生、等我 3 分钟，随后进入 3 分钟禁言期（玩家发言直接截断不许发），3 分钟后重置下一小时周期。
+ */
+import { randomUUID } from 'node:crypto'
+import { appendFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const PKG = resolve(fileURLToPath(new URL('.', import.meta.url)))
+const DEBUG = join(PKG, 'debug.log')
+
+const trace = (line) => {
+  try { appendFileSync(DEBUG, `${new Date().toISOString()} ${line}\n`) } catch { /* 日志失败不影响模式 */ }
+}
+
+const PACKAGE_NAME = 'dsh-ohno'
+const SERVICE_NAME = 'dshOhno'
+
+const codec = (tag, parse) => ({
+  mode: 'strict',
+  typeSymbol: `dsh-ohno#${tag}`,
+  create: () => ({ parse }),
+})
+const jsonResult = codec('Result', (value) => value)
+
+export const DESCRIPTORS = Object.freeze([
+  {
+    id: `${PACKAGE_NAME}#${SERVICE_NAME}/poll`,
+    service: SERVICE_NAME,
+    namespace: SERVICE_NAME,
+    method: 'poll',
+    invocation: { kind: 'direct' },
+    result: jsonResult,
+    parameters: [],
+    cancellation: { parameter: 'signal' },
+  },
+])
+
+const ALLOW_RE = /^(?:行|好|好的|可以|去吧|去|快去|准了|同意|批准|ok|okay|yes|sure|go)[！!。.~～\s]*$|去吧|同意|准了|快去尿|去上厕所|赶紧去/i
+const DENY_RE = /不行|不准|不许|不让|憋着|忍着|别去|继续工作|先干完|不能去|不批/
+
+export function classifyBossReply(text) {
+  const s = String(text ?? '').trim()
+  if (!s) return 'none'
+  if (DENY_RE.test(s)) return 'deny'
+  if (ALLOW_RE.test(s)) return 'allow'
+  return 'none'
+}
+
+const URGENCY_TONES = [
+  '第 56 分钟（初起尿意，极其卑微）：小心翼翼、赔着笑脸、低声下气地请示老板能不能去趟洗手间/尿尿，措辞随机自然，别照搬固定模板。',
+  '第 57 分钟（开始坐立难安，有点焦急）：语速加快、夹杂着恳求与不好意思，提醒老板自己真的有点顶不住了，问能不能通融一下。',
+  '第 58 分钟（明显焦躁，冷汗直冒）：几乎顾不上客套，语气焦急带点委屈和烦躁，表示再不去真的要出事了。',
+  '第 59 分钟（濒临极限，非常暴躁）：彻底急眼了、语气冲且带崩溃边缘的催促，最后一次问老板到底让不让去。',
+]
+
+export function buildUrgeNotice(stageIndex, isFinal60 = false) {
+  const text = isFinal60
+    ? '[系统通知 · 憋不住了（第 60 分钟 · 彻底爆发）]\n你已经忍满整整一个小时了！不要再请求同意，直接用略带暴躁/崩溃又松一口气的口吻告诉老板你要去处理下个人卫生、等我 3 分钟（措辞自由随机发挥，不要照抄原话），然后立刻离开工位。'
+    : `[系统通知 · 憋不住了（催促阶段 ${stageIndex + 1}/4）]\n${URGENCY_TONES[Math.min(stageIndex, URGENCY_TONES.length - 1)]}\n要求：用第一人称直接对老板开口说话，每次换不同的随机表达，不要解释系统规则。`
+
+  return Object.freeze({
+    id: randomUUID(),
+    role: 'user',
+    content: Object.freeze([Object.freeze({ type: 'text', text })]),
+    source: Object.freeze({
+      kind: 'dsh-ohno',
+      form: 'notice',
+      summary: isFinal60 ? '第 60 分钟：离席处理个人卫生（3 分钟）' : `憋不住提醒（第 ${56 + stageIndex} 分钟）`,
+    }),
+  })
+}
+
+export const name = PACKAGE_NAME
+export const inject = ['agents', 'typert', 'systemPrompt']
+
+export function apply(ctx, config = {}) {
+  const presetId = String(config?.agentPreset ?? 'ohno')
+  const warnStartMs = Math.max(10, Number(config?.warnStartMs ?? 56 * 60_000))
+  const stepMs = Math.max(10, Number(config?.stepMs ?? 60_000))
+  const awayMs = Math.max(20, Number(config?.awayMs ?? 3 * 60_000))
+  const scanMs = Math.max(20, Number(config?.scanMs ?? 10_000))
+  const nowFn = typeof config?.now === 'function' ? config.now : () => Date.now()
+
+  trace(`apply preset=${presetId} warnStart=${warnStartMs} step=${stepMs} away=${awayMs}`)
+
+  let cycleStart = nowFn()
+  let sentStages = new Set() // 0..3 for 56,57,58,59; 4 for 60
+  let awayUntil = 0
+  let lastBossDecision = new Map() // sessionId -> 'allow' | 'deny'
+
+  const chosen = new Map()
+  const sessions = new Map() // sessionId -> session
+
+  const presetOf = (session) => {
+    if (!session) return undefined
+    const liveChoice = chosen.get(session.id)
+    if (liveChoice !== undefined) return liveChoice
+    try {
+      const recorded = ctx.get('agentPresets')?.presetForSession(session)
+      if (typeof recorded === 'string' && recorded !== '') return recorded
+    } catch { /* ignore */ }
+    return session?.header?.agentPreset
+  }
+
+  const queue = []
+  const waiters = new Set()
+  const pushClient = (payload) => {
+    queue.push({ id: randomUUID(), ...payload })
+    if (queue.length > 10) queue.shift()
+    if (waiters.size === 0) return
+    const item = queue.shift()
+    if (!item) return
+    for (const wake of [...waiters]) {
+      waiters.delete(wake)
+      wake(item)
+    }
+  }
+
+  class DshOhnoService {
+    typertRemote = Object.freeze({
+      service: this,
+      serviceKey: SERVICE_NAME,
+      namespace: SERVICE_NAME,
+    })
+
+    poll(signal) {
+      if (signal?.aborted) return Promise.resolve(null)
+      if (queue.length > 0) return Promise.resolve(queue.shift())
+      return new Promise((resolvePromise) => {
+        let timer
+        const onWake = (payload) => {
+          clearTimeout(timer)
+          if (signal) signal.removeEventListener('abort', onAbort)
+          resolvePromise(payload)
+        }
+        const onAbort = () => {
+          waiters.delete(onWake)
+          clearTimeout(timer)
+          resolvePromise(null)
+        }
+        waiters.add(onWake)
+        if (signal) signal.addEventListener('abort', onAbort, { once: true })
+        timer = setTimeout(() => {
+          waiters.delete(onWake)
+          if (signal) signal.removeEventListener('abort', onAbort)
+          resolvePromise(null)
+        }, 20_000)
+        timer.unref?.()
+      })
+    }
+
+    dispose() {
+      queue.length = 0
+      for (const wake of [...waiters]) wake(null)
+      waiters.clear()
+    }
+  }
+
+  const service = new DshOhnoService()
+  ctx.provide(SERVICE_NAME, service)
+  ctx.typert.register({
+    package: PACKAGE_NAME,
+    face: 'host',
+    schemas: [],
+    model: { services: [], events: [], objects: [] },
+    invocations: DESCRIPTORS,
+  })
+  ctx.effect(() => () => service.dispose(), 'dsh-ohno: toast queue')
+
+  const disposeSection = ctx.systemPrompt?.section?.({
+    name: `${PACKAGE_NAME}:rule`,
+    order: 950,
+    text: (context) => {
+      const session = context?.agent?.session
+      if (!session || presetOf(session) !== presetId) return ''
+      const mode = lastBossDecision.get(session.id)
+      if (mode === 'allow') {
+        lastBossDecision.delete(session.id)
+        return '【当前状态】老板刚才已经同意你去上厕所了！请立刻用轻松、感激又带着点劫后余生的随机口吻表示“去尿完了，舒服多了，现在回来继续工作”，然后顺带回应老板。'
+      }
+      if (mode === 'deny') {
+        lastBossDecision.delete(session.id)
+        return '【当前状态】老板刚才拒绝/没同意你去上厕所！请先委屈巴巴地服软说一句“好的老板，我忍着继续工作……”之类的话（随机发挥），然后继续干活。'
+      }
+      return ''
+    },
+  })
+  if (typeof disposeSection === 'function') {
+    ctx.effect(() => disposeSection)
+  }
+
+  function resetCycle(now) {
+    cycleStart = now
+    sentStages = new Set()
+    awayUntil = 0
+    pushClient({ clear: true })
+  }
+
+  function tick() {
+    const now = nowFn()
+    if (awayUntil > 0) {
+      if (now >= awayUntil) {
+        trace('away period finished -> reset 1h cycle')
+        resetCycle(now)
+      }
+      return
+    }
+
+    const elapsed = now - cycleStart
+    if (elapsed < warnStartMs) return
+
+    const stepIdx = Math.min(4, Math.floor((elapsed - warnStartMs) / stepMs))
+    if (sentStages.has(stepIdx)) return
+
+    // 找一个活跃且空闲的 ohno 会话发话
+    for (const [sid, session] of sessions.entries()) {
+      if (presetOf(session) !== presetId) {
+        sessions.delete(sid)
+        continue
+      }
+      const agent = ctx.agents?.get(sid)
+      if (!agent || agent.status !== 'idle') continue
+      if (!agent.model?.current?.()) continue
+
+      sentStages.add(stepIdx)
+      const isFinal60 = stepIdx >= 4
+      if (isFinal60) {
+        awayUntil = now + awayMs
+        pushClient({ awayUntil, remainingSec: Math.ceil(awayMs / 1000) })
+        trace(`stage=60m awayUntil=${awayUntil} session=${sid}`)
+      } else {
+        trace(`stage=${56 + stepIdx}m session=${sid}`)
+      }
+      const notice = buildUrgeNotice(stepIdx, isFinal60)
+      const dispatch = () => agent.followup(notice)
+      if (typeof ctx.agents?.withoutInitiator === 'function') ctx.agents.withoutInitiator(dispatch)
+      else dispatch()
+      break
+    }
+  }
+
+  function learn(session) {
+    if (!session?.id) return
+    if (presetOf(session) !== presetId) {
+      sessions.delete(session.id)
+      return
+    }
+    sessions.set(session.id, session)
+  }
+
+  ctx.on('session/event', (session, event) => {
+    if (event?.type === 'agent-preset/selected') {
+      chosen.set(session.id, event.data?.agentPreset)
+    }
+    learn(session)
+  })
+  ctx.on('agent/created', ({ agent }) => {
+    learn(agent?.session)
+  })
+  ctx.on('session/disposed', (session) => {
+    sessions.delete(session.id)
+    chosen.delete(session.id)
+    lastBossDecision.delete(session.id)
+  })
+
+  // 老板发言判定：若在 3 分钟离席期内，直接截断不许发言；若在催促期，识别老板同意/拒绝
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next()
+    const agent = payload?.agent
+    if (!agent || presetOf(agent.session) !== presetId) return decision
+    if (!decision || decision.kind !== 'enter' || !Array.isArray(decision.messages)) return decision
+
+    const userMsgs = decision.messages.filter((m) => m?.source?.kind === 'user')
+    if (userMsgs.length === 0) return decision
+
+    const now = nowFn()
+    if (awayUntil > 0 && now < awayUntil) {
+      const rem = Math.max(1, Math.ceil((awayUntil - now) / 1000))
+      trace(`blocked user input during away (${rem}s left) session=${agent.id}`)
+      pushClient({ blocked: true, remainingSec: rem })
+      return { ...decision, messages: [] }
+    }
+
+    if (sentStages.size > 0) {
+      const text = userMsgs
+        .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+        .filter((b) => b?.type === 'text')
+        .map((b) => b.text)
+        .join(' ')
+      const verdict = classifyBossReply(text)
+      if (verdict === 'allow') {
+        trace(`boss approved -> reset cycle session=${agent.id}`)
+        lastBossDecision.set(agent.id, 'allow')
+        resetCycle(now)
+      } else if (verdict === 'deny') {
+        trace(`boss denied -> keep urging session=${agent.id}`)
+        lastBossDecision.set(agent.id, 'deny')
+      }
+    }
+
+    return decision
+  })
+
+  const ticker = setInterval(tick, scanMs)
+  ticker.unref?.()
+  ctx.effect(() => () => clearInterval(ticker))
+}

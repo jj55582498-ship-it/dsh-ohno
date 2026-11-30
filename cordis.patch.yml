@@ -1,0 +1,7 @@
+# 憋不住了模式：宿主钩子按 preset `ohno` 认会话。
+- insert:
+    - id: dsh-ohno
+      name: dsh-ohno
+      config:
+        # 只认这个 preset 的会话
+        agentPreset: ohno
